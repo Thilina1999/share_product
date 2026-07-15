@@ -1,0 +1,153 @@
+name: Deploy Backend to Provider.lk
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy-backend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout backend repo
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check project files
+        run: |
+          echo "Current folder:"
+          pwd
+          echo "Files:"
+          ls -la
+          echo "Node version:"
+          node -v
+          echo "NPM version:"
+          npm -v
+
+      - name: Install backend dependencies in GitHub runner
+        run: npm install
+
+      - name: Build TypeScript backend
+        run: npm run build
+
+      - name: Check build output
+        run: |
+          echo "Checking dist folder..."
+          ls -la dist
+          test -f dist/index.js
+
+      - name: Prepare deployment package
+        run: |
+          rm -rf deploy
+          mkdir deploy
+
+          cp -r dist deploy/dist
+          cp package.json deploy/package.json
+
+          if [ -f package-lock.json ]; then
+            cp package-lock.json deploy/package-lock.json
+          fi
+
+          echo "Deployment package:"
+          ls -la deploy
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/provider_key
+          chmod 600 ~/.ssh/provider_key
+
+          ssh-keygen -y -f ~/.ssh/provider_key > /dev/null
+
+          ssh-keyscan -p ${{ secrets.SSH_PORT }} ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Test SSH connection
+        run: |
+          ssh -i ~/.ssh/provider_key -p ${{ secrets.SSH_PORT }} \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} \
+            "echo SSH connection successful && pwd && ls -la"
+
+      - name: Ensure backend folder exists
+        run: |
+          ssh -i ~/.ssh/provider_key -p ${{ secrets.SSH_PORT }} \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} \
+            "mkdir -p ${{ secrets.BACKEND_PATH }}"
+
+      - name: Deploy backend files
+        run: |
+          rsync -az --delete \
+            --exclude ".env" \
+            --exclude "node_modules" \
+            -e "ssh -i ~/.ssh/provider_key -p ${{ secrets.SSH_PORT }}" \
+            deploy/ \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:${{ secrets.BACKEND_PATH }}/
+
+      - name: Install production dependencies and restart app
+        run: |
+          ssh -i ~/.ssh/provider_key -p ${{ secrets.SSH_PORT }} \
+            ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} << 'EOF'
+              set -e
+
+              APP_ROOT="patient-management-backend"
+              APP_PATH="/home/dinusham/patient-management-backend"
+              NODE_ENV_PATH="/home/dinusham/nodevenv/patient-management-backend/24/bin/activate"
+
+              echo "Going to backend folder..."
+              cd "$APP_PATH"
+
+              echo "Current backend folder:"
+              pwd
+
+              echo "Files before install:"
+              ls -la
+
+              echo "Removing invalid node_modules only if it is a real folder..."
+              if [ -d node_modules ] && [ ! -L node_modules ]; then
+                rm -rf node_modules
+              fi
+
+              echo "Installing modules using CloudLinux Node.js Selector..."
+              cloudlinux-selector install-modules --json \
+                --interpreter nodejs \
+                --user dinusham \
+                --app-root "$APP_ROOT"
+
+              echo "Activating Node.js environment..."
+              source "$NODE_ENV_PATH"
+
+              echo "Node:"
+              which node
+              node -v
+
+              echo "NPM:"
+              which npm
+              npm -v
+
+              echo "Running npm install inside Node.js Selector environment..."
+              npm install --omit=dev
+
+              echo "Checking express..."
+              node -e "require('express'); console.log('express installed successfully')"
+
+              echo "Checking dotenv..."
+              node -e "require('dotenv'); console.log('dotenv installed successfully')"
+
+              echo "Checking startup file..."
+              test -f dist/index.js
+
+              echo "Restarting Node.js app..."
+              cloudlinux-selector restart --json \
+                --interpreter nodejs \
+                --user dinusham \
+                --app-root "$APP_ROOT"
+
+              echo "Backend deployment finished."
+          EOF
